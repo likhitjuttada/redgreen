@@ -89,6 +89,8 @@ def _supabase_status(episode_id: str) -> Optional[StatusResponse]:
             files_touched=r.get("files_touched", 0) or 0,
             cross_val_passed=r.get("cross_val_passed") or 0,
             cross_val_failed=r.get("cross_val_failed") or 0,
+            regressions_broken=r.get("regressions_broken") or 0,
+            regressions_list=list(r.get("regressions_list") or []),
         )
         for r in agent_rows
     ]

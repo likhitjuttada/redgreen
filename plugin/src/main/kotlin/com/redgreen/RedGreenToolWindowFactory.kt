@@ -301,10 +301,17 @@ class RedGreenToolWindow(private val project: Project) {
         while (agentTableModel.rowCount > 0) agentTableModel.removeRow(0)
     }
 
-    /** Phase label combines status + elapsed_ms + cross-val score. */
+    /** Phase label combines status + elapsed_ms + cross-val score + regressions. */
     private fun phaseLabel(a: AgentResult): String {
         val totalCV = a.cross_val_passed + a.cross_val_failed
         val cvHint = if (totalCV > 0) " · ${a.cross_val_passed}/$totalCV peer tests" else ""
+        // Regression hint is only meaningful post-green_ok (phase 3 has run).
+        val regHint = when {
+            a.regressions_broken > 0 -> " · WARN ${a.regressions_broken} regression" +
+                (if (a.regressions_broken == 1) "" else "s")
+            a.status == "green_ok" && totalCV > 0 -> " · 0 regressions"
+            else -> ""
+        }
         return when {
             a.status == "pending" && a.elapsed_ms == 0 -> "waiting for model…"
             a.status == "pending" && a.elapsed_ms > 0 -> "model done · running RED gate"
@@ -312,7 +319,7 @@ class RedGreenToolWindow(private val project: Project) {
             a.status == "red_failed" -> "RED ✗ failed"
             a.status == "green_ok" -> {
                 val hackHint = if (a.cross_val_passed > 0 && a.cross_val_failed >= a.cross_val_passed) " (weak)" else ""
-                if (a.agent == winnerAgentName) "🏆 WINNER · GREEN ✓$cvHint" else "GREEN ✓$cvHint$hackHint"
+                if (a.agent == winnerAgentName) "🏆 WINNER · GREEN ✓$cvHint$regHint" else "GREEN ✓$cvHint$hackHint$regHint"
             }
             a.status == "green_failed" -> {
                 val why = a.eliminated_reason ?: ""
@@ -345,7 +352,16 @@ class RedGreenToolWindow(private val project: Project) {
 
         detailHeader.text = "${humanAgentName(match.agent)} — ${match.model} — ${phaseLabel(match)}"
         val reason = match.eliminated_reason ?: "(no elimination reason — agent is still racing or won)"
-        detailBody.text = reason
+        val regBlock = if (match.regressions_broken > 0) {
+            val listed = match.regressions_list.joinToString("\n  ")
+            val suffix = if (match.regressions_broken > match.regressions_list.size) {
+                "\n  …and ${match.regressions_broken - match.regressions_list.size} more"
+            } else ""
+            "\n\nBroke ${match.regressions_broken} pre-existing test" +
+                (if (match.regressions_broken == 1) "" else "s") +
+                ":\n  $listed$suffix"
+        } else ""
+        detailBody.text = reason + regBlock
         detailBody.caretPosition = 0
     }
 
@@ -407,6 +423,9 @@ private class StatusCellRenderer(
         val c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
         if (value is String) {
             foreground = when {
+                // Regressing rows (including the winner if every candidate regressed)
+                // get amber to flag the broken sibling flow without hiding the rank.
+                value.contains("WARN") && value.contains("regression") -> JBColor(0xD98000, 0xFFB84D)
                 value.startsWith("🏆") -> JBColor(0xB88800, 0xE0B84B)
                 value.startsWith("GREEN ✓") -> JBColor(0x3FB950, 0x3FB950)
                 value.startsWith("RED ✓") -> JBColor(0xCF8A4B, 0xE0A05A)
