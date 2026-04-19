@@ -40,6 +40,11 @@ rather than silencing the SYMPTOM.
 
 Ranking principles, in priority order:
 
+0. Regression-free wins. A candidate that breaks zero pre-existing tests
+   beats any candidate that regressed one, all else roughly equal. Only
+   prefer a regressor if it is clearly more correct than every clean
+   alternative — and say so explicitly in the reasoning.
+
 1. Cause, not symptom. Patches that ADD code (guard clause, domain
    exception, boundary coercion, missing await) beat patches that MUTATE
    existing code values to dodge the failure path. Example: a patch that
@@ -227,11 +232,18 @@ def _build_user_prompt(request: AnalyzeRequest, candidates: list[dict]) -> str:
     for i, c in enumerate(candidates):
         patch = (c.get("patch") or "").strip()[:1800]
         rationale = (c.get("rationale") or "").strip()[:600]
+        reg_n = int(c.get("regressions_broken", 0) or 0)
+        reg_list = c.get("regressions_list") or []
+        reg_line = (
+            f"  regressions: {reg_n} pre-existing tests broken "
+            f"({', '.join(reg_list[:3]) if reg_list else 'none'})"
+        )
         lines += [
             "",
             f"Candidate [{c['agent']}]",
             f"  model: {c.get('model', '?')}",
             f"  cross-val: {c.get('cross_val_passed', 0)} passed, {c.get('cross_val_failed', 0)} failed",
+            reg_line,
             f"  files touched: {c.get('files_touched', 1)}",
             "  rationale: " + rationale,
             "  patch:",

@@ -54,6 +54,8 @@ def upsert_agent(
     rationale: str | None = None,
     cross_val_passed: int | None = None,
     cross_val_failed: int | None = None,
+    regressions_broken: int | None = None,
+    regressions_list: list[str] | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "episode_id": episode_id,
@@ -71,14 +73,21 @@ def upsert_agent(
         payload["cross_val_passed"] = cross_val_passed
     if cross_val_failed is not None:
         payload["cross_val_failed"] = cross_val_failed
+    if regressions_broken is not None:
+        payload["regressions_broken"] = regressions_broken
+    if regressions_list is not None:
+        payload["regressions_list"] = list(regressions_list)
     try:
         client().table("agents").upsert(payload, on_conflict="episode_id,agent").execute()
     except Exception as e:  # noqa: BLE001
-        # Schema v3 not applied yet? Fall back to legacy payload (drop the new fields).
-        msg = str(e)
-        if "cross_val" in msg and ("column" in msg.lower() or "does not exist" in msg.lower()):
+        # Schema v3/v4 not applied yet? Fall back to legacy payload.
+        msg = str(e).lower()
+        is_missing_column = "column" in msg or "does not exist" in msg
+        if is_missing_column and ("cross_val" in msg or "regressions" in msg):
             payload.pop("cross_val_passed", None)
             payload.pop("cross_val_failed", None)
+            payload.pop("regressions_broken", None)
+            payload.pop("regressions_list", None)
             client().table("agents").upsert(payload, on_conflict="episode_id,agent").execute()
         else:
             raise

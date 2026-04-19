@@ -60,6 +60,8 @@ class RunnerResult:
     passed: int = 0
     failed: int = 0
     errors: int = 0
+    tests_passed: list[str] = field(default_factory=list)
+    tests_failed: list[str] = field(default_factory=list)
 
 
 def _run_in_docker_sync(
@@ -68,6 +70,7 @@ def _run_in_docker_sync(
     test_files: Optional[dict[str, str]] = None,
     patch: Optional[str],
     repo_snapshot_path: str,
+    phase: Optional[str] = None,
 ) -> RunnerResult:
     payload: dict = {
         "episode_id": "n/a",
@@ -79,6 +82,8 @@ def _run_in_docker_sync(
         payload["test_files"] = test_files
     if test_code:
         payload["test_code"] = test_code
+    if phase is not None:
+        payload["phase"] = phase
 
     cmd = [
         "docker", "run", "--rm", "--network", "none", "-i",
@@ -100,6 +105,8 @@ def _run_in_docker_sync(
         passed=int(obj.get("passed", 0)),
         failed=int(obj.get("failed", 0)),
         errors=int(obj.get("errors", 0)),
+        tests_passed=list(obj.get("tests_passed") or []),
+        tests_failed=list(obj.get("tests_failed") or []),
     )
 
 
@@ -237,6 +244,39 @@ class AgentOutcome:
     green_ms: int = 0
     cross_val_passed: int = 0
     cross_val_failed: int = 0
+    regressions_broken: int = 0
+    regressions_list: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BaselineResult:
+    passed: set[str]
+    failed: set[str]
+    ok: bool
+    duration_ms: int
+
+
+async def _phase0_baseline(request: AnalyzeRequest) -> BaselineResult:
+    """Run the repo's existing tests on the UNPATCHED snapshot. The set of
+    passers becomes the baseline `B` that every candidate is compared against.
+
+    Runs concurrently with Phase 1 (gen + RED) so its latency is hidden
+    behind the LLM round-trips.
+    """
+    snap = _prepare_snapshot(pathlib.Path(request.repo_snapshot_path))
+    try:
+        r = await run_in_docker(
+            test_code=None, test_files=None, patch=None,
+            repo_snapshot_path=str(snap), phase="baseline",
+        )
+    finally:
+        shutil.rmtree(snap, ignore_errors=True)
+    return BaselineResult(
+        passed=set(r.tests_passed),
+        failed=set(r.tests_failed),
+        ok=(r.status != "ERROR"),
+        duration_ms=r.duration_ms,
+    )
 
 
 def _slug(s: str) -> str:
@@ -530,13 +570,85 @@ def test_{module_stem}_parses():
 
 # -------- race all agents --------
 
-def _rank_by_cross_val(outcomes: list[AgentOutcome]) -> list[AgentOutcome]:
-    """Cross-validation ordering: most peer tests passed, then fewest
-    files touched, then fastest wall-clock. Used both as the fallback
-    ranking and as the candidate shortlist for the quality judge."""
+def _rank_survivors(outcomes: list[AgentOutcome]) -> list[AgentOutcome]:
+    """Survivor ordering. Four gates now inform the sort:
+
+      1. Regression-free first. A patch that broke any pre-existing test
+         sorts below every clean patch, regardless of peer score.
+      2. Among ties, more peer tests passed.
+      3. Among ties on peer score (typical when all 4/4), fewer regressions
+         (only matters when every candidate regressed something).
+      4. Fewer files touched, then fastest wall-clock.
+
+    Demote-not-eliminate: a regressing candidate is still eligible to win
+    if it's the only one standing.
+    """
     survivors = [o for o in outcomes if o.status == "green_ok"]
-    survivors.sort(key=lambda o: (-o.cross_val_passed, o.files_touched, o.elapsed_ms))
+    survivors.sort(key=lambda o: (
+        1 if o.regressions_broken > 0 else 0,
+        -o.cross_val_passed,
+        o.regressions_broken,
+        o.files_touched,
+        o.elapsed_ms,
+    ))
     return survivors
+
+
+# -------- phase 3: regression gate --------
+
+async def _phase3_regression_gate(
+    outcomes: list[AgentOutcome],
+    baseline: BaselineResult,
+    request: AnalyzeRequest,
+    episode_id: str,
+) -> list[AgentOutcome]:
+    """For each green_ok candidate, run the repo's existing tests against
+    its patched snapshot. `regressions = baseline.passed - candidate.passed`:
+    pre-existing tests that passed before the patch and fail after.
+
+    Status stays green_ok (demote semantics) — the count affects ranking,
+    not survival. Runs the 4 candidates in parallel via asyncio.gather.
+    """
+    async def one(outcome: AgentOutcome) -> AgentOutcome:
+        if outcome.status != "green_ok":
+            return outcome
+        spec = outcome.spec
+        tag = f"{spec.name:<13}"
+
+        snap = _prepare_snapshot(pathlib.Path(request.repo_snapshot_path))
+        try:
+            r = await run_in_docker(
+                test_code=None, test_files=None,
+                patch=outcome.patch,
+                repo_snapshot_path=str(snap),
+                phase="regression",
+            )
+        finally:
+            shutil.rmtree(snap, ignore_errors=True)
+
+        regressions = baseline.passed - set(r.tests_passed)
+        outcome.regressions_broken = len(regressions)
+        outcome.regressions_list = sorted(regressions)[:5]
+
+        print(
+            f"  {tag} REGR     {outcome.regressions_broken}/{len(baseline.passed)} regressions "
+            f"({r.duration_ms}ms)",
+            flush=True,
+        )
+
+        supa.upsert_agent(
+            episode_id=episode_id, agent=spec.name, model=spec.model,
+            status=outcome.status, elapsed_ms=outcome.elapsed_ms,
+            files_touched=outcome.files_touched,
+            test_code=outcome.test_code, patch_unified_diff=outcome.patch, rationale=outcome.rationale,
+            cross_val_passed=outcome.cross_val_passed,
+            cross_val_failed=outcome.cross_val_failed,
+            regressions_broken=outcome.regressions_broken,
+            regressions_list=outcome.regressions_list,
+        )
+        return outcome
+
+    return list(await asyncio.gather(*[one(o) for o in outcomes]))
 
 
 async def _judge_and_rank(
@@ -548,7 +660,7 @@ async def _judge_and_rank(
     exception vs generic, match codebase conventions). The cross-val
     score is the tiebreak if the judge returns something we can't use.
     """
-    ranked = _rank_by_cross_val(outcomes)
+    ranked = _rank_survivors(outcomes)
     if not ranked:
         return None, None
     if len(ranked) == 1:
@@ -568,6 +680,8 @@ async def _judge_and_rank(
             "cross_val_passed": o.cross_val_passed,
             "cross_val_failed": o.cross_val_failed,
             "files_touched": o.files_touched,
+            "regressions_broken": o.regressions_broken,
+            "regressions_list": o.regressions_list[:3],
         }
         for o in ranked[:3]
     ]
@@ -578,7 +692,9 @@ async def _judge_and_rank(
         if judge_pick is not None:
             print(
                 f"  JUDGE    picked {judge_pick.spec.name} "
-                f"(cross-val {judge_pick.cross_val_passed}P, judge {verdict.elapsed_ms}ms): "
+                f"(cross-val {judge_pick.cross_val_passed}P, "
+                f"regressions {judge_pick.regressions_broken}, "
+                f"judge {verdict.elapsed_ms}ms): "
                 f"{verdict.reasoning[:160]}",
                 flush=True,
             )
@@ -622,10 +738,26 @@ async def run_episode(
         supa.upsert_agent(episode_id=episode_id, agent=s.name, model=s.model, status="pending")
 
     started = time.monotonic()
-    print(f"\n=== episode {episode_id} — phase 1: gen + RED for {len(specs)} agents ===", flush=True)
+    print(f"\n=== episode {episode_id} — phase 1: gen + RED for {len(specs)} agents (baseline running) ===", flush=True)
+
+    # Baseline runs concurrently with Phase 1 so its latency hides behind the
+    # LLM round-trips. We only need it before Phase 3, not before Phase 1.
+    baseline_task = asyncio.create_task(_phase0_baseline(request))
 
     # Phase 1: every agent generates a candidate and proves their test reproduces the bug.
     phase1 = await asyncio.gather(*[_phase1_gen_and_red(s, request, episode_id) for s in specs])
+
+    try:
+        baseline = await baseline_task
+    except Exception as e:  # noqa: BLE001
+        print(f"  [baseline] failed: {e} — regression gate will be skipped", flush=True)
+        baseline = BaselineResult(passed=set(), failed=set(), ok=False, duration_ms=0)
+    else:
+        print(
+            f"  BASELINE {len(baseline.passed)} passing, {len(baseline.failed)} failing "
+            f"({baseline.duration_ms}ms)",
+            flush=True,
+        )
 
     red_passers = [o for o in phase1 if o.status == "red_ok"]
     if not red_passers:
@@ -650,11 +782,23 @@ async def run_episode(
         _phase2_cross_validate(o, combined_tests, request, episode_id) for o in red_passers
     ])
 
+    # Phase 3: regression gate. Per green_ok candidate, confirm the patch
+    # doesn't break any pre-existing test from baseline B. Status stays
+    # green_ok — count affects ranking, not survival.
+    if baseline.ok:
+        print(
+            f"\n=== phase 3: regression gate (baseline: {len(baseline.passed)} passers) ===",
+            flush=True,
+        )
+        phase2 = list(await _phase3_regression_gate(phase2, baseline, request, episode_id))
+    else:
+        print("\n=== phase 3: regression gate skipped (baseline unavailable) ===", flush=True)
+
     # Eliminated-at-phase-1 agents keep their earlier outcomes; merge for the response.
     eliminated = [o for o in phase1 if o.status != "red_ok"]
     outcomes = eliminated + phase2
 
-    # Phase 3: quality judge — picks the most idiomatic fix among top cross-val survivors.
+    # Phase 4: quality judge — picks the most idiomatic fix among top survivors.
     winner, verdict = await _judge_and_rank(request, outcomes)
     total_elapsed = int((time.monotonic() - started) * 1000)
 
@@ -678,6 +822,8 @@ async def run_episode(
             rationale=(winner.rationale or "") + judge_note,
             cross_val_passed=winner.cross_val_passed,
             cross_val_failed=winner.cross_val_failed,
+            regressions_broken=winner.regressions_broken,
+            regressions_list=winner.regressions_list,
         )
 
     supa.finalize_episode(
@@ -699,6 +845,8 @@ async def run_episode(
             "files_touched": winner.files_touched, "total_elapsed_ms": winner.elapsed_ms,
             "cross_val_passed": winner.cross_val_passed,
             "cross_val_failed": winner.cross_val_failed,
+            "regressions_broken": winner.regressions_broken,
+            "regressions_list": list(winner.regressions_list),
             "judge_reasoning": verdict.reasoning if verdict else "",
         },
         "outcomes": _serialize(outcomes),
@@ -712,6 +860,10 @@ def _serialize(outcomes: list[AgentOutcome]) -> list[dict]:
             "agent": o.spec.name, "model": o.spec.model, "status": o.status,
             "elapsed_ms": o.elapsed_ms, "files_touched": o.files_touched,
             "eliminated_reason": o.eliminated_reason,
+            "cross_val_passed": o.cross_val_passed,
+            "cross_val_failed": o.cross_val_failed,
+            "regressions_broken": o.regressions_broken,
+            "regressions_list": list(o.regressions_list),
         }
         for o in outcomes
     ]
