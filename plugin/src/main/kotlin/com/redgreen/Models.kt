@@ -27,6 +27,8 @@ data class AgentResult(
     val eliminated_reason: String? = null,
     val cross_val_passed: Int = 0,
     val cross_val_failed: Int = 0,
+    val regressions_broken: Int = 0,
+    val regressions_list: List<String> = emptyList(),
 )
 
 data class Winner(

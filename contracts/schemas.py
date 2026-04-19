@@ -14,7 +14,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 # Agent catalog — the 4 originals plus 8 M5-era hypotheses. A dynamic
 # router selects up to 4 of these per episode based on the stacktrace.
@@ -34,6 +34,7 @@ Agent = Literal[
 ]
 RunStatus = Literal["RED", "GREEN", "ERROR"]
 EpisodeState = Literal["racing", "completed", "no_winner"]
+RunPhase = Literal["red", "cross_val", "baseline", "regression"]
 
 
 # ---------- Plugin -> Backend ----------
@@ -74,12 +75,24 @@ class RunRequest(BaseModel):
         description="None for the RED gate (reproduce bug); unified diff for the GREEN gate.",
     )
     repo_snapshot_path: str
+    phase: Optional[RunPhase] = Field(
+        default=None,
+        description="Explicit phase tag. None preserves the legacy infer-from-patch behavior. 'baseline'/'regression' enable node-ID-set reporting.",
+    )
 
 
 class RunResponse(BaseModel):
     status: RunStatus
     stdout: str
     duration_ms: int
+    tests_passed: list[str] = Field(
+        default_factory=list,
+        description="Pytest node IDs that passed. Populated when the runner has --json-report; empty otherwise.",
+    )
+    tests_failed: list[str] = Field(
+        default_factory=list,
+        description="Pytest node IDs that failed or errored.",
+    )
 
 
 # ---------- Plugin <- Backend (poll) ----------
@@ -93,6 +106,11 @@ class AgentResult(BaseModel):
     files_touched: int = 0
     cross_val_passed: int = 0
     cross_val_failed: int = 0
+    regressions_broken: int = 0
+    regressions_list: list[str] = Field(
+        default_factory=list,
+        description="Up to 5 pytest node IDs that regressed (passed on baseline, failed on this patch).",
+    )
 
 
 class Winner(BaseModel):
