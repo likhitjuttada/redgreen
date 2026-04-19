@@ -7,17 +7,29 @@ Runs inside the Docker runner. Expects a JSON RunRequest on stdin:
       "agent": "null_guard",
       "test_code": "def test_repro(): ...",
       "patch_unified_diff": "...",   // optional
-      "repo_snapshot_path": "/work"  // snapshot mounted at /work
+      "repo_snapshot_path": "/work", // snapshot mounted at /work
+      "phase": "red"|"cross_val"|"baseline"|"regression"|null
     }
 
 Returns a JSON RunResponse on stdout:
 
-    {"status": "RED"|"GREEN"|"ERROR", "stdout": "...", "duration_ms": int}
+    {
+      "status": "RED"|"GREEN"|"ERROR",
+      "stdout": "...",
+      "duration_ms": int,
+      "passed": int, "failed": int, "errors": int,
+      "tests_passed": [nodeid, ...],
+      "tests_failed": [nodeid, ...]
+    }
 
 Gate semantics:
-  - No patch provided -> RED gate: expect pytest to FAIL on the new test.
-  - Patch provided    -> GREEN gate: expect pytest to PASS on the new test
-                                     AND all pre-existing tests still pass.
+  - phase=="red" or (phase is None and no patch): expect the generated test to FAIL.
+  - phase=="cross_val" or (phase is None and patch given): legacy GREEN gate.
+  - phase=="baseline": no patch, no new tests — enumerate passing node IDs on the
+                       unpatched snapshot.
+  - phase=="regression": patch applied, no new tests — enumerate passing node IDs
+                         on the patched snapshot. rc=1 is expected (a regression
+                         in `tests/` is the very signal we're looking for).
 """
 
 from __future__ import annotations
@@ -27,10 +39,12 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 
 NEW_TEST_PATH_RELATIVE = "tests/test_redgreen_generated.py"
+JSON_REPORT_PATH = str(pathlib.Path(tempfile.gettempdir()) / "redgreen_pytest_report.json")
 
 
 def _log(msg: str) -> None:
@@ -136,9 +150,20 @@ def _find_subsequence(haystack: list[str], needle: list[str]) -> int:
 
 
 def _run_pytest(repo_root: pathlib.Path, target: str) -> tuple[int, str, int]:
+    # Clear any stale report file from a prior invocation in the same container.
+    try:
+        pathlib.Path(JSON_REPORT_PATH).unlink()
+    except FileNotFoundError:
+        pass
     started = time.monotonic()
     proc = subprocess.run(
-        ["python", "-m", "pytest", target, "-q", "--tb=short", "-p", "no:cacheprovider"],
+        [
+            sys.executable, "-m", "pytest", target,
+            "-q", "--tb=short", "-p", "no:cacheprovider",
+            "--json-report", f"--json-report-file={JSON_REPORT_PATH}",
+            "--json-report-omit=keywords,log",
+            "--timeout=30",
+        ],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
@@ -167,6 +192,31 @@ def _parse_pytest_counts(output: str) -> tuple[int, int, int]:
     return passed, failed, errors
 
 
+def _parse_pytest_json(path: str) -> tuple[list[str], list[str]]:
+    """Return (tests_passed, tests_failed) as sorted node-id lists.
+
+    Empty lists when the report is missing or malformed — the caller treats
+    that as "no per-test visibility; trust the aggregate counts".
+    """
+    try:
+        data = json.loads(pathlib.Path(path).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return [], []
+    passed: list[str] = []
+    failed: list[str] = []
+    for t in data.get("tests", []):
+        nodeid = t.get("nodeid") or ""
+        outcome = t.get("outcome") or ""
+        if outcome == "passed":
+            passed.append(nodeid)
+        elif outcome in ("failed", "error"):
+            failed.append(nodeid)
+        # skipped / xfailed / xpassed: neither set (they're not "real" passes or breaks).
+    passed.sort()
+    failed.sort()
+    return passed, failed
+
+
 def main() -> int:
     raw = sys.stdin.read()
     try:
@@ -180,21 +230,24 @@ def main() -> int:
         print(json.dumps({"status": "ERROR", "stdout": f"snapshot missing: {repo_root}", "duration_ms": 0}))
         return 0
 
-    tests_dir = repo_root / "tests"
-    tests_dir.mkdir(parents=True, exist_ok=True)
-
-    # Write test files. Two modes:
-    #   - legacy: `test_code` (single file) -> tests/test_redgreen_generated.py
-    #   - cross-val: `test_files` (dict name -> content) -> tests/<name>
-    #   Both can be present (rare, but supported — write both).
-    if req.get("test_files"):
-        for name, content in req["test_files"].items():
-            safe = pathlib.Path(name).name  # disallow path traversal
-            (tests_dir / safe).write_text(content)
-    if req.get("test_code"):
-        (tests_dir / NEW_TEST_PATH_RELATIVE.split("/", 1)[1]).write_text(req["test_code"])
-
+    phase = req.get("phase")  # None | "red" | "cross_val" | "baseline" | "regression"
     patch = req.get("patch_unified_diff")
+    skip_test_writes = phase in ("baseline", "regression")
+
+    if not skip_test_writes:
+        tests_dir = repo_root / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+
+        # Write test files. Two modes:
+        #   - legacy: `test_code` (single file) -> tests/test_redgreen_generated.py
+        #   - cross-val: `test_files` (dict name -> content) -> tests/<name>
+        if req.get("test_files"):
+            for name, content in req["test_files"].items():
+                safe = pathlib.Path(name).name  # disallow path traversal
+                (tests_dir / safe).write_text(content)
+        if req.get("test_code"):
+            (tests_dir / NEW_TEST_PATH_RELATIVE.split("/", 1)[1]).write_text(req["test_code"])
+
     if patch:
         try:
             _apply_unified_diff(repo_root, patch)
@@ -204,8 +257,14 @@ def main() -> int:
 
     rc, output, elapsed_ms = _run_pytest(repo_root, "tests/")
     passed, failed, errors = _parse_pytest_counts(output)
+    tests_passed, tests_failed = _parse_pytest_json(JSON_REPORT_PATH)
+    report_present = bool(tests_passed or tests_failed)
 
-    if patch is None:
+    if phase in ("baseline", "regression"):
+        # "Tests ran and we got a report" -> GREEN. rc=1 is expected for
+        # regression (breaks are the signal); rc=0/5 for a clean baseline.
+        status = "GREEN" if report_present else "ERROR"
+    elif patch is None:
         # RED gate semantics unchanged.
         if rc == 1 and "test_redgreen_generated" in output:
             status = "RED"
@@ -216,10 +275,14 @@ def main() -> int:
         else:
             status = "ERROR"
     else:
-        # GREEN gate. In cross-validation mode the caller wants the raw pass
-        # count regardless of status; in legacy mode keep the "all pass or bust"
-        # semantics so older flows still work.
+        # Legacy/cross-val GREEN gate.
         status = "GREEN" if rc in (0, 5) else "ERROR"
+
+    if not report_present and phase in ("baseline", "regression"):
+        _log(
+            "[runner] pytest-json-report produced no file; "
+            "tests_passed/tests_failed will be empty — is pytest-json-report installed?"
+        )
 
     print(json.dumps({
         "status": status,
@@ -228,6 +291,8 @@ def main() -> int:
         "passed": passed,
         "failed": failed,
         "errors": errors,
+        "tests_passed": tests_passed,
+        "tests_failed": tests_failed,
     }))
     return 0
 
